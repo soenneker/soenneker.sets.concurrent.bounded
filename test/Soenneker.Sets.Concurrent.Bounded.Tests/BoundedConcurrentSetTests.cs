@@ -8,6 +8,17 @@ namespace Soenneker.Sets.Concurrent.Bounded.Tests;
 public sealed class BoundedConcurrentSetTests : UnitTest
 {
     [Test]
+    public void Values_reflects_changes_before_enumeration()
+    {
+        var set = new BoundedConcurrentSet<int>(10);
+        set.TryAdd(1);
+        var view = set.Values;
+        set.TryRemove(1);
+        set.TryAdd(2);
+        view.Should().Equal(2);
+    }
+
+    [Test]
     public void Constructor_sets_MaxSize()
     {
         var set = new BoundedConcurrentSet<int>(42);

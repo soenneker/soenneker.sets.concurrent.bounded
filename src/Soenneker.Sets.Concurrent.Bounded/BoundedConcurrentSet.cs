@@ -33,7 +33,14 @@ public sealed class BoundedConcurrentSet<T> : IBoundedConcurrentSet<T> where T :
 
     public int MaxSize { get; }
 
-    public IEnumerable<T> Values => _index.Keys;
+    public IEnumerable<T> Values
+    {
+        get
+        {
+            foreach (var entry in _index)
+                yield return entry.Key;
+        }
+    }
 
     public BoundedConcurrentSet(int maxSize, int capacityHint = 0, int trimBatchSize = 64, int trimStartOveragePercent = 5, int maxTrimWorkPerCall = 4096,
         int resyncAfterNoProgress = 8, int queueOverageFactor = 4, IEqualityComparer<T>? comparer = null)

@@ -45,6 +45,6 @@
 
     <ItemGroup>
         <PackageReference Include="Soenneker.Atomics.Longs" Version="11.0.42" />
-        <PackageReference Include="Soenneker.Atomics.ValueInts" Version="11.0.46" />
+        <PackageReference Include="Soenneker.Atomics.ValueInts" Version="11.0.47" />
     </ItemGroup>
 </Project>

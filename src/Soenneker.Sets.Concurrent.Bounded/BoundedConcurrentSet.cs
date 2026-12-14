@@ -139,7 +139,7 @@ public sealed class BoundedConcurrentSet<T> : IBoundedConcurrentSet<T> where T :
 
     /// <summary>
     /// Evicts older candidates (best-effort) until under MaxSize or we exhaust the work budget.
-    /// Uses generation tokens to avoid costly dictionary removes for stale queue entries.
+    /// Uses generation tokens to preserve entries added again after removal.
     /// </summary>
     private void TrimBestEffort()
     {
@@ -167,12 +167,8 @@ public sealed class BoundedConcurrentSet<T> : IBoundedConcurrentSet<T> where T :
 
             _approxQueued.Decrement();
 
-            // Fast stale check: only proceed if this queued generation is still the current live generation.
-            if (!_index.TryGetValue(node.Value, out Entry entry) || entry.Gen != node.Gen)
-                continue;
-
-            // Remove only if the entry is exactly the one we observed (prevents removing a newer re-add).
-            if (_index.TryRemove(new KeyValuePair<T, Entry>(node.Value, entry)))
+            // Compare the queued generation atomically with removal so a re-add survives.
+            if (_index.TryRemove(new KeyValuePair<T, Entry>(node.Value, new Entry(node.Gen))))
             {
                 _approxCount.Decrement();
                 removed++;

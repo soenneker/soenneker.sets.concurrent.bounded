@@ -89,36 +89,35 @@ public sealed class BoundedConcurrentSet<T> : IBoundedConcurrentSet<T> where T :
 
     public bool TryAdd(T value)
     {
+        // Repeated values need neither a new generation nor a dictionary write lock.
+        if (_index.ContainsKey(value))
+        {
+            MaintainBounds();
+            return false;
+        }
+
         // Per-key generation prevents old queue nodes from matching a newer re-add.
         long gen = _nextGen.Increment();
 
-        if (_index.TryAdd(value, new Entry(gen)))
+        bool added = _index.TryAdd(value, new Entry(gen));
+        if (added)
         {
             _approxCount.Increment();
-
             _fifo.Enqueue(new Node(value, gen));
             _approxQueued.Increment();
-
-            // Best-effort: only start trimming when we're meaningfully above max.
-            if (_approxCount.Read() > _trimStartThreshold)
-                TrimBestEffort();
-
-            // Opportunistically prune stale backlog if queue is ballooning (bounded work inside).
-            if (_approxQueued.Read() > _queueOverageTrimThreshold)
-                PruneQueueBestEffort();
-
-            return true;
         }
 
-        // Even if it existed, help trim when heavily over.
+        MaintainBounds();
+        return added;
+    }
+
+    private void MaintainBounds()
+    {
         if (_approxCount.Read() > _trimStartThreshold)
             TrimBestEffort();
 
-        // If queue ballooned, pruning can reduce future trim costs even if the set is stable.
         if (_approxQueued.Read() > _queueOverageTrimThreshold)
             PruneQueueBestEffort();
-
-        return false;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

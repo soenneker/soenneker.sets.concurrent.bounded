@@ -74,11 +74,8 @@ public sealed class BoundedConcurrentSet<T> : IBoundedConcurrentSet<T> where T :
         long qThresh = (long)maxSize * queueOverageFactor;
         _queueOverageTrimThreshold = qThresh > int.MaxValue ? int.MaxValue : (int)qThresh;
 
-        int concurrencyLevel = Math.Max(2, Environment.ProcessorCount);
-
-        _index = capacityHint > 0
-            ? new ConcurrentDictionary<T, Entry>(concurrencyLevel, capacityHint, comparer)
-            : new ConcurrentDictionary<T, Entry>(concurrencyLevel, 31, comparer);
+        int concurrencyLevel = Math.Clamp(Environment.ProcessorCount, 2, Math.Max(2, maxSize));
+        _index = new ConcurrentDictionary<T, Entry>(concurrencyLevel, capacityHint > 0 ? capacityHint : Math.Min(maxSize, 31), comparer);
 
         _fifo = new ConcurrentQueue<Node>();
 

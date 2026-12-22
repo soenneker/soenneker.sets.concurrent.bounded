@@ -8,6 +8,36 @@ namespace Soenneker.Sets.Concurrent.Bounded.Tests;
 public sealed class BoundedConcurrentSetTests : UnitTest
 {
     [Test]
+    public void Empty_views_validate_keys_and_reflect_first_insert()
+    {
+        var set = new BoundedConcurrentSet<string>(32);
+        var view = set.Values;
+        view.Should().BeEmpty();
+        set.ToArray().Should().BeEmpty();
+        set.TryRemove("missing").Should().BeFalse();
+        Action contains = () => set.Contains(null!);
+        Action remove = () => set.TryRemove(null!);
+        contains.Should().Throw<ArgumentNullException>();
+        remove.Should().Throw<ArgumentNullException>();
+        set.TryAdd("first").Should().BeTrue();
+        view.Should().Equal("first");
+    }
+
+    [Test]
+    public void Stale_generations_do_not_evict_a_reinserted_equivalent_key()
+    {
+        var set = new BoundedConcurrentSet<string>(2, trimStartOveragePercent: 0, comparer: StringComparer.OrdinalIgnoreCase);
+        set.TryAdd("one");
+        set.TryAdd("two");
+        set.TryRemove("ONE");
+        set.TryAdd("One");
+        set.TryAdd("three");
+        set.Contains("one").Should().BeTrue();
+        set.Contains("two").Should().BeFalse();
+        set.Contains("THREE").Should().BeTrue();
+    }
+
+    [Test]
     public void Values_reflects_changes_before_enumeration()
     {
         var set = new BoundedConcurrentSet<int>(10);

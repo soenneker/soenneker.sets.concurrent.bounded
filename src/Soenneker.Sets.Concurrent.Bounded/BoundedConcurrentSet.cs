@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using Soenneker.Atomics.Longs;
 using Soenneker.Atomics.ValueInts;
 using Soenneker.Sets.Concurrent.Bounded.Abstract;
@@ -12,8 +13,8 @@ namespace Soenneker.Sets.Concurrent.Bounded;
 /// <inheritdoc cref="IBoundedConcurrentSet{T}"/>
 public sealed class BoundedConcurrentSet<T> : IBoundedConcurrentSet<T> where T : notnull
 {
-    private readonly ConcurrentDictionary<T, Entry> _index;
-    private readonly ConcurrentQueue<Node> _fifo;
+    private volatile ConcurrentDictionary<T, long>? _index;
+    private ConcurrentQueue<Node> _fifo = null!; // Published together with the index.
 
     private readonly int _trimBatchSize;
     private readonly int _trimStartThreshold;
@@ -37,7 +38,11 @@ public sealed class BoundedConcurrentSet<T> : IBoundedConcurrentSet<T> where T :
     {
         get
         {
-            foreach (var entry in _index)
+            ConcurrentDictionary<T, long>? index = _index;
+            if (index is null)
+                yield break;
+
+            foreach (var entry in index)
                 yield return entry.Key;
         }
     }
@@ -74,29 +79,65 @@ public sealed class BoundedConcurrentSet<T> : IBoundedConcurrentSet<T> where T :
         long qThresh = (long)maxSize * queueOverageFactor;
         _queueOverageTrimThreshold = qThresh > int.MaxValue ? int.MaxValue : (int)qThresh;
 
-        int concurrencyLevel = Math.Clamp(Environment.ProcessorCount, 2, Math.Max(2, maxSize));
-        _index = new ConcurrentDictionary<T, Entry>(concurrencyLevel, capacityHint > 0 ? capacityHint : Math.Min(maxSize, 31), comparer);
-
-        _fifo = new ConcurrentQueue<Node>();
-
-        _approxCount = new ValueAtomicInt(0);
-        _nextGen = new AtomicLong(0);
-        _approxQueued = new ValueAtomicInt(0);
+        // Honor explicit preallocation and comparer choices at construction.
+        if (capacityHint > 0 || comparer is not null)
+            CreateStorage(capacityHint, comparer);
     }
 
+    private ConcurrentDictionary<T, long> CreateStorage(int capacityHint, IEqualityComparer<T>? comparer)
+    {
+        int concurrencyLevel = Math.Clamp(Environment.ProcessorCount, 2, Math.Max(2, MaxSize));
+        var index = new ConcurrentDictionary<T, long>(concurrencyLevel, capacityHint > 0 ? capacityHint : Math.Min(MaxSize, 31), comparer);
+        _fifo = new ConcurrentQueue<Node>();
+        _index = index;
+        return index;
+    }
+
+    private ConcurrentDictionary<T, long> InitializeStorage()
+    {
+        // Reserve generation one for the first writer. No generation is issued
+        // to a queue node until the index and queue have both been published.
+        var spin = new SpinWait();
+        while (!_nextGen.TryCompareExchange(1, 0))
+        {
+            if (_index is { } existing)
+                return existing;
+
+            spin.SpinOnce();
+        }
+
+        try
+        {
+            return _index ?? CreateStorage(0, null);
+        }
+        catch
+        {
+            _nextGen.Write(0);
+            throw;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryAdd(T value)
     {
+        ConcurrentDictionary<T, long> index = _index ?? InitializeStorage();
+
         // Repeated values need neither a new generation nor a dictionary write lock.
-        if (_index.ContainsKey(value))
+        if (index.ContainsKey(value))
         {
             MaintainBounds();
             return false;
         }
 
+        return AddCandidate(index, value);
+    }
+
+    private bool AddCandidate(ConcurrentDictionary<T, long> index, T value)
+    {
         // Per-key generation prevents old queue nodes from matching a newer re-add.
         long gen = _nextGen.Increment();
 
-        bool added = _index.TryAdd(value, new Entry(gen));
+        bool added = index.TryAdd(value, gen);
         if (added)
         {
             _approxCount.Increment();
@@ -118,11 +159,26 @@ public sealed class BoundedConcurrentSet<T> : IBoundedConcurrentSet<T> where T :
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool Contains(T value) => _index.ContainsKey(value);
+    public bool Contains(T value)
+    {
+        ConcurrentDictionary<T, long>? index = _index;
+        if (index is not null)
+            return index.ContainsKey(value);
+
+        ArgumentNullException.ThrowIfNull(value, "key");
+        return false;
+    }
 
     public bool TryRemove(T value)
     {
-        if (_index.TryRemove(value, out _))
+        ConcurrentDictionary<T, long>? index = _index;
+        if (index is null)
+        {
+            ArgumentNullException.ThrowIfNull(value, "key");
+            return false;
+        }
+
+        if (index.TryRemove(value, out _))
         {
             _approxCount.Decrement();
             return true;
@@ -131,7 +187,7 @@ public sealed class BoundedConcurrentSet<T> : IBoundedConcurrentSet<T> where T :
         return false;
     }
 
-    public T[] ToArray() => _index.Keys.ToArray();
+    public T[] ToArray() => _index?.Keys.ToArray() ?? Array.Empty<T>();
 
     /// <summary>
     /// Evicts older candidates (best-effort) until under MaxSize or we exhaust the work budget.
@@ -164,7 +220,7 @@ public sealed class BoundedConcurrentSet<T> : IBoundedConcurrentSet<T> where T :
             _approxQueued.Decrement();
 
             // Compare the queued generation atomically with removal so a re-add survives.
-            if (_index.TryRemove(new KeyValuePair<T, Entry>(node.Value, new Entry(node.Gen))))
+            if (_index!.TryRemove(new KeyValuePair<T, long>(node.Value, node.Gen)))
             {
                 _approxCount.Decrement();
                 removed++;
@@ -204,14 +260,11 @@ public sealed class BoundedConcurrentSet<T> : IBoundedConcurrentSet<T> where T :
             if (!_fifo.TryDequeue(out Node node))
                 break;
 
-            _approxQueued.Decrement();
-
-            // Discard stale nodes, but preserve live candidates for later FIFO eviction.
-            if (_index.TryGetValue(node.Value, out Entry entry) && entry.Gen == node.Gen)
-            {
+            // Requeuing a live candidate leaves the queue depth unchanged.
+            if (_index!.TryGetValue(node.Value, out long generation) && generation == node.Gen)
                 _fifo.Enqueue(node);
-                _approxQueued.Increment();
-            }
+            else
+                _approxQueued.Decrement();
         }
     }
 
@@ -222,11 +275,9 @@ public sealed class BoundedConcurrentSet<T> : IBoundedConcurrentSet<T> where T :
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ResyncApproxCount()
     {
-        int exact = _index.Count;
+        int exact = _index!.Count;
         _approxCount.Exchange(exact);
     }
 
     private readonly record struct Node(T Value, long Gen);
-
-    private readonly record struct Entry(long Gen);
 }
